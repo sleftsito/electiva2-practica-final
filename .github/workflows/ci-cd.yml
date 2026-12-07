@@ -1,0 +1,89 @@
+name: Final DevOps CI/CD
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: slefsito/electiva2-practica-final
+
+jobs:
+  test:
+    name: Install dependencies and run unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run unit and HTTP tests
+        run: python -m unittest discover -s tests -v
+
+  docker:
+    name: Build, test and publish Docker image
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      image_ref: ${{ steps.publish.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build --platform linux/amd64 -t "$IMAGE_NAME:$GITHUB_SHA" .
+      - name: Verify running container
+        run: |
+          docker run -d --name hello-test -p 127.0.0.1:3000:3000 "$IMAGE_NAME:$GITHUB_SHA"
+          trap 'docker rm -f hello-test' EXIT
+          for attempt in $(seq 1 30); do
+            if response=$(curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:3000/health) && jq -e '.status == "ok"' <<< "$response"; then
+              curl -fsS 'http://127.0.0.1:3000/?utm_source=chatgpt.com' | grep -F '¡Hola, mundo!'
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs hello-test
+          exit 1
+      - name: Log in to Docker Hub
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          test -n "$DOCKERHUB_TOKEN" || { echo "::error::Configure DOCKERHUB_TOKEN in repository secrets."; exit 1; }
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username slefsito --password-stdin
+      - name: Publish image to Docker Hub
+        id: publish
+        run: |
+          docker push "$IMAGE_NAME:$GITHUB_SHA"
+          for tag in 1.0.0 latest; do
+            docker tag "$IMAGE_NAME:$GITHUB_SHA" "$IMAGE_NAME:$tag"
+            docker push "$IMAGE_NAME:$tag"
+          done
+          digest_ref=$(docker image inspect "$IMAGE_NAME:$GITHUB_SHA" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep -m1 "^$IMAGE_NAME@sha256:")
+          echo "image_ref=docker.io/$digest_ref" >> "$GITHUB_OUTPUT"
+          printf '### Docker Hub\n\n- Image: %s\n- Digest: %s\n' "$IMAGE_NAME" "$digest_ref" >> "$GITHUB_STEP_SUMMARY"
+      - name: Log out of Docker Hub
+        if: always()
+        run: docker logout
+
+  deploy:
+    name: Deploy to production (Render)
+    needs: docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy published image and verify production
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_OWNER_ID: ${{ vars.RENDER_OWNER_ID || secrets.RENDER_OWNER_ID }}
+          IMAGE_REF: ${{ needs.docker.outputs.image_ref }}
+        run: bash scripts/deploy-render.sh
